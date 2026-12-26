@@ -2269,4 +2269,176 @@ def Torch_TorchaoDequantizeAffineOp : Torch_Op<
   }];
 }
 
+// Functional collectives keep observable communication effects. In particular,
+// HasValueSemantics describes tensor aliasing, not whether an op is Pure.
+def Torch_C10dFunctionalAllGatherIntoTensorOp
+    : Torch_Op<"_c10d_functional.all_gather_into_tensor", [AllowsTypeRefinement,
+                                                           HasValueSemantics,
+                                                           ReadOnly]> {
+  let summary = "Gather rank-local tensors along dimension zero";
+  let description = [{
+    Corresponds to `_c10d_functional::all_gather_into_tensor`. The result is a
+    fresh tensor containing the inputs from the named process group in rank
+    order. Its leading dimension is the input leading dimension multiplied by
+    group_size; the remaining dimensions and dtype are unchanged.
+
+    This operation starts communication and is deliberately not Pure. Consumers
+    must respect the corresponding wait_tensor before accessing asynchronous
+    results. Lowering to a synchronous collective may discharge that wait.
+  }];
+  let arguments = (ins AnyTorchTensorType:$input, Torch_IntType:$group_size,
+      Torch_StringType:$group_name);
+  let results = (outs AnyTorchTensorType:$result);
+  let assemblyFormat = [{
+    $input `,` $group_size `,` $group_name attr-dict
+    `:` qualified(type($input)) `,` qualified(type($group_size)) `,`
+    qualified(type($group_name)) `->` qualified(type($result))
+  }];
+  let hasVerifier = 1;
+}
+
+// Functional variants use immutable tensor values while retaining communication
+// effects. Coalesced variants are expanded before backend type conversion.
+class Torch_C10dFunctionalTensorOp<string name, dag args>
+    : Torch_Op<name, [AllowsTypeRefinement, HasValueSemantics, ReadOnly]> {
+  let arguments = args;
+  let results = (outs AnyTorchTensorType:$result);
+  let assemblyFormat =
+      "operands attr-dict `:` functional-type(operands, results)";
+  let hasVerifier = 1;
+}
+
+class Torch_C10dFunctionalTensorListOp<string name, dag args>
+    : Torch_Op<name, [AllowsTypeRefinement, HasValueSemantics, ReadOnly]> {
+  let arguments = args;
+  let results = (outs AnyTorchListOfTensorType:$result);
+  let assemblyFormat =
+      "operands attr-dict `:` functional-type(operands, results)";
+  let hasVerifier = 1;
+}
+
+def Torch_C10dFunctionalAllReduceOp
+    : Torch_C10dFunctionalTensorOp<"_c10d_functional.all_reduce",
+                                   (ins AnyTorchTensorType:$input,
+                                       Torch_StringType:$reduce_op,
+                                       Torch_StringType:$group_name)>;
+
+def Torch_C10dFunctionalAllReduceCoalescedOp
+    : Torch_C10dFunctionalTensorListOp<"_c10d_functional.all_reduce_coalesced",
+                                       (ins AnyTorchListOfTensorType:$inputs,
+                                           Torch_StringType:$reduce_op,
+                                           Torch_StringType:$group_name)>;
+
+def Torch_C10dFunctionalAllGatherIntoTensorCoalescedOp
+    : Torch_C10dFunctionalTensorListOp<
+          "_c10d_functional.all_gather_into_tensor_coalesced",
+          (ins AnyTorchListOfTensorType:$inputs, Torch_IntType:$group_size,
+              Torch_StringType:$group_name)>;
+
+def Torch_C10dFunctionalReduceScatterTensorOp
+    : Torch_C10dFunctionalTensorOp<
+          "_c10d_functional.reduce_scatter_tensor",
+          (ins AnyTorchTensorType:$input, Torch_StringType:$reduce_op,
+              Torch_IntType:$group_size, Torch_StringType:$group_name)>;
+
+def Torch_C10dFunctionalReduceScatterTensorCoalescedOp
+    : Torch_C10dFunctionalTensorListOp<
+          "_c10d_functional.reduce_scatter_tensor_coalesced",
+          (ins AnyTorchListOfTensorType:$inputs, Torch_StringType:$reduce_op,
+              Torch_IntType:$group_size, Torch_StringType:$group_name)>;
+
+def Torch_C10dFunctionalAllToAllSingleOp
+    : Torch_C10dFunctionalTensorOp<
+          "_c10d_functional.all_to_all_single",
+          (ins AnyTorchTensorType:$input,
+              AnyTorchListOfTorchIntType:$output_split_sizes,
+              AnyTorchListOfTorchIntType:$input_split_sizes,
+              Torch_StringType:$group_name)>;
+
+def Torch_C10dFunctionalBroadcastOp
+    : Torch_C10dFunctionalTensorOp<"_c10d_functional.broadcast",
+                                   (ins AnyTorchTensorType:$input,
+                                       Torch_IntType:$src,
+                                       Torch_StringType:$group_name)>;
+
+// Autograd dispatch entries have the same forward communication semantics.
+// Training requires separate backward graph capture before dialect lowering.
+def Torch_C10dFunctionalAutogradAllGatherIntoTensorOp
+    : Torch_C10dFunctionalTensorOp<
+          "_c10d_functional_autograd.all_gather_into_tensor",
+          (ins AnyTorchTensorType:$input, Torch_IntType:$group_size,
+              Torch_StringType:$group_name)>;
+
+def Torch_C10dFunctionalAutogradReduceScatterTensorOp
+    : Torch_C10dFunctionalTensorOp<
+          "_c10d_functional_autograd.reduce_scatter_tensor",
+          (ins AnyTorchTensorType:$input, Torch_StringType:$reduce_op,
+              Torch_IntType:$group_size, Torch_StringType:$group_name)>;
+
+def Torch_C10dFunctionalAutogradAllToAllSingleOp
+    : Torch_C10dFunctionalTensorOp<
+          "_c10d_functional_autograd.all_to_all_single",
+          (ins AnyTorchTensorType:$input,
+              AnyTorchListOfTorchIntType:$output_split_sizes,
+              AnyTorchListOfTorchIntType:$input_split_sizes,
+              Torch_StringType:$group_name)>;
+
+// Mutable variants deliberately omit value-semantics and read-only traits.
+// ReduceOpVariants must retain their updates before backend conversion.
+class Torch_C10dMutableTensorOp<string name, dag args>
+    : Torch_Op<name, [AllowsTypeRefinement]> {
+  let arguments = args;
+  let results = (outs AnyTorchTensorType:$result);
+  let assemblyFormat =
+      "operands attr-dict `:` functional-type(operands, results)";
+  let hasVerifier = 1;
+}
+
+def Torch_C10dFunctionalAllReduceInplaceOp
+    : Torch_C10dMutableTensorOp<"_c10d_functional.all_reduce_",
+                                (ins AnyTorchTensorType:$input,
+                                    Torch_StringType:$reduce_op,
+                                    Torch_StringType:$group_name)>;
+
+def Torch_C10dFunctionalBroadcastInplaceOp
+    : Torch_C10dMutableTensorOp<"_c10d_functional.broadcast_",
+                                (ins AnyTorchTensorType:$input,
+                                    Torch_IntType:$src,
+                                    Torch_StringType:$group_name)>;
+
+def Torch_C10dFunctionalAllGatherIntoTensorOutOp
+    : Torch_C10dMutableTensorOp<
+          "_c10d_functional.all_gather_into_tensor_out",
+          (ins AnyTorchTensorType:$input, Torch_IntType:$group_size,
+              Torch_StringType:$group_name, AnyTorchTensorType:$out)>;
+
+def Torch_C10dFunctionalAllReduceCoalescedInplaceOp
+    : Torch_Op<
+          "_c10d_functional.all_reduce_coalesced_", [AllowsTypeRefinement]> {
+  let arguments = (ins AnyTorchListOfTensorType:$inputs,
+      Torch_StringType:$reduce_op, Torch_StringType:$group_name);
+  let results = (outs AnyTorchListOfTensorType:$result);
+  let assemblyFormat =
+      "operands attr-dict `:` functional-type(operands, results)";
+  let hasVerifier = 1;
+}
+
+def Torch_C10dFunctionalWaitTensorOp
+    : Torch_Op<"_c10d_functional.wait_tensor", [AllowsTypeRefinement,
+                                                ReadOnly]> {
+  let summary = "Wait for a functional collective result";
+  let description = [{
+    Waits for communication producing tensor to complete, and returns the same
+    tensor. This operation aliases its input and has observable synchronization
+    effects, so it has neither HasValueSemantics nor Pure. It must remain in the
+    IR until the target lowering has established the producer is synchronous.
+  }];
+  let arguments = (ins AnyTorchTensorType:$tensor);
+  let results = (outs AnyTorchTensorType:$result);
+  let assemblyFormat = [{
+    $tensor attr-dict `:` qualified(type($tensor)) `->` qualified(type($result))
+  }];
+  let hasVerifier = 1;
+}
+
 #endif // TORCH_OPS

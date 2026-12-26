@@ -64,6 +64,8 @@ public:
         enableStaticShape, enableI32Index ? 32u : 64u, allowNonFinites};
     torch_to_stablehlo::populateBasicOpPatternsAndLegality(
         typeConverter, patterns, target, options);
+    torch_to_stablehlo::populateCollectiveOpPatternsAndLegality(
+        typeConverter, patterns, target, options);
     torch_to_stablehlo::populateViewLikeOpPatternsAndLegality(
         typeConverter, patterns, target, options);
     torch_to_stablehlo::populateGatherScatterOpPatternsAndLegality(

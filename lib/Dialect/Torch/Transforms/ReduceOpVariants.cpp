@@ -13,6 +13,7 @@
 #include "mlir/Transforms/DialectConversion.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
 #include "torch-mlir/Dialect/Torch/Transforms/Passes.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/StringExtras.h"
 
 using namespace mlir;
@@ -268,6 +269,151 @@ void TorchMatchSpecializedBackendOp::populateSpecializedConversions(
 bool isSpecializedOperation(Torch::OperatorOp op) { return true; }
 } // namespace
 
+// Coalesced collectives have a fixed list in exported FX graphs. Expand them
+// before shape refinement so each result can acquire its own tensor type.
+namespace {
+static bool isCoalescedCollective(Operation *op) {
+  return isa<C10dFunctionalAllReduceCoalescedOp,
+             C10dFunctionalAllGatherIntoTensorCoalescedOp,
+             C10dFunctionalReduceScatterTensorCoalescedOp,
+             C10dFunctionalAllReduceCoalescedInplaceOp>(op);
+}
+
+static Value collectiveValueTensor(PatternRewriter &rewriter, Location loc,
+                                   Value tensor) {
+  if (isa<NonValueTensorType>(tensor.getType()))
+    return CopyToValueTensorOp::create(rewriter, loc, tensor);
+  return tensor;
+}
+
+class ReduceAutogradCollective : public RewritePattern {
+public:
+  ReduceAutogradCollective(MLIRContext *context)
+      : RewritePattern(MatchAnyOpTypeTag(), 2, context) {}
+
+  LogicalResult matchAndRewrite(Operation *op,
+                                PatternRewriter &rewriter) const override {
+    StringRef name;
+    if (isa<C10dFunctionalAutogradAllGatherIntoTensorOp>(op))
+      name = C10dFunctionalAllGatherIntoTensorOp::getOperationName();
+    else if (auto scatter =
+                 dyn_cast<C10dFunctionalAutogradReduceScatterTensorOp>(op)) {
+      std::string reduction;
+      if (!matchPattern(scatter.getReduceOp(), m_TorchConstantStr(reduction)) ||
+          reduction != "sum")
+        return op->emitError(
+            "autograd reduce-scatter requires a constant sum reduction");
+      name = C10dFunctionalReduceScatterTensorOp::getOperationName();
+    } else if (isa<C10dFunctionalAutogradAllToAllSingleOp>(op))
+      name = C10dFunctionalAllToAllSingleOp::getOperationName();
+    else
+      return failure();
+    OperationState state(op->getLoc(), name);
+    state.addOperands(op->getOperands());
+    state.addTypes(op->getResultTypes());
+    rewriter.replaceOp(op, rewriter.create(state)->getResults());
+    return success();
+  }
+};
+
+class ExpandCoalescedCollective : public RewritePattern {
+public:
+  ExpandCoalescedCollective(MLIRContext *context)
+      : RewritePattern(MatchAnyOpTypeTag(), 2, context) {}
+
+  LogicalResult matchAndRewrite(Operation *op,
+                                PatternRewriter &rewriter) const override {
+    if (!isCoalescedCollective(op))
+      return failure();
+    auto list = op->getOperand(0).getDefiningOp<PrimListConstructOp>();
+    if (!list || list.getElements().empty())
+      return op->emitError(
+          "coalesced collective requires a nonempty constructed tensor list");
+    bool inplace = isa<C10dFunctionalAllReduceCoalescedInplaceOp>(op);
+    if (inplace && llvm::any_of(list.getElements(), [](Value value) {
+          return !isa<NonValueTensorType>(value.getType());
+        }))
+      return op->emitError("mutable collective requires mutable tensors or "
+                           "functionalized FX import");
+    // Backend implementations may either snapshot a coalesced list or launch
+    // its in-place reductions sequentially. Repeated storage is therefore not
+    // safe to reinterpret as independent value-semantic collectives. The FX
+    // functionalization path additionally checks aliases through views.
+    if (inplace) {
+      llvm::SmallDenseSet<Value> inputs;
+      for (Value input : list.getElements())
+        if (!inputs.insert(input).second)
+          return op->emitError(
+              "in-place coalesced collective requires inputs with distinct "
+              "storage; aliased inputs have backend-dependent semantics");
+    }
+    StringRef name = C10dFunctionalAllReduceOp::getOperationName();
+    if (isa<C10dFunctionalAllGatherIntoTensorCoalescedOp>(op))
+      name = C10dFunctionalAllGatherIntoTensorOp::getOperationName();
+    else if (isa<C10dFunctionalReduceScatterTensorCoalescedOp>(op))
+      name = C10dFunctionalReduceScatterTensorOp::getOperationName();
+    SmallVector<Value> snapshots, results;
+    for (Value input : list.getElements())
+      snapshots.push_back(collectiveValueTensor(rewriter, op->getLoc(), input));
+    for (Value input : snapshots) {
+      auto inputType = cast<BaseTensorType>(input.getType());
+      OperationState state(op->getLoc(), name);
+      state.addOperands(input);
+      state.addOperands(op->getOperands().drop_front());
+      state.addTypes(ValueTensorType::get(getContext(), std::nullopt,
+                                          inputType.getOptionalDtype()));
+      results.push_back(rewriter.create(state)->getResult(0));
+    }
+    if (inplace) {
+      for (auto [result, input] : llvm::zip(results, list.getElements()))
+        createOverwriteTensorContents(rewriter, op->getLoc(), result, input);
+      rewriter.replaceOp(op, list.getResult());
+      return success();
+    }
+    auto resultListType = cast<ListType>(op->getResult(0).getType());
+    if (isa<NonValueTensorType>(resultListType.getContainedType()))
+      for (Value &result : results)
+        result = CopyToNonValueTensorOp::create(rewriter, op->getLoc(), result);
+    rewriter.replaceOpWithNewOp<PrimListConstructOp>(op, resultListType,
+                                                     results);
+    return success();
+  }
+};
+
+class ReduceMutableCollective : public RewritePattern {
+public:
+  ReduceMutableCollective(MLIRContext *context)
+      : RewritePattern(MatchAnyOpTypeTag(), 2, context) {}
+
+  LogicalResult matchAndRewrite(Operation *op,
+                                PatternRewriter &rewriter) const override {
+    if (!isa<C10dFunctionalAllReduceInplaceOp, C10dFunctionalBroadcastInplaceOp,
+             C10dFunctionalAllGatherIntoTensorOutOp>(op))
+      return failure();
+    bool out = isa<C10dFunctionalAllGatherIntoTensorOutOp>(op);
+    Value destination = op->getOperand(out ? 3 : 0);
+    auto destinationType = dyn_cast<NonValueTensorType>(destination.getType());
+    if (!destinationType)
+      return op->emitError("mutable collective requires mutable tensors or "
+                           "functionalized FX import");
+    StringRef name = C10dFunctionalAllReduceOp::getOperationName();
+    if (out)
+      name = C10dFunctionalAllGatherIntoTensorOp::getOperationName();
+    else if (isa<C10dFunctionalBroadcastInplaceOp>(op))
+      name = C10dFunctionalBroadcastOp::getOperationName();
+    OperationState state(op->getLoc(), name);
+    state.addOperands(
+        collectiveValueTensor(rewriter, op->getLoc(), op->getOperand(0)));
+    state.addOperands(op->getOperands().slice(1, 2));
+    state.addTypes(destinationType.getWithValueSemantics());
+    Value result = rewriter.create(state)->getResult(0);
+    createOverwriteTensorContents(rewriter, op->getLoc(), result, destination);
+    rewriter.replaceOp(op, destination);
+    return success();
+  }
+};
+} // namespace
+
 // Reduce Ops without value semantics but the corresponding without trailing
 // underscore variant doesn't exist.
 namespace {
@@ -431,6 +577,8 @@ struct ReduceOpVariantsPass
     patterns.add<ReduceTrailingUnderscoreInplaceVariant>(context);
     patterns.add(reduceNonValueTensorLiteralOpToValueTensorLiteralOp);
     patterns.add<ReduceNonValueSemanticOps>(context);
+    patterns.add<ExpandCoalescedCollective, ReduceMutableCollective,
+                 ReduceAutogradCollective>(context);
 
     // Create specialized matcher:
     auto specialized =
@@ -443,6 +591,16 @@ struct ReduceOpVariantsPass
     target.addIllegalOp<NonValueTensorLiteralOp>();
     target.addIllegalOp<AtenBernoulli_FloatOp>();
     target.addIllegalOp<AtenArangeStartOutOp>();
+    target.addIllegalOp<C10dFunctionalAllReduceCoalescedOp,
+                        C10dFunctionalAllGatherIntoTensorCoalescedOp,
+                        C10dFunctionalReduceScatterTensorCoalescedOp,
+                        C10dFunctionalAllReduceCoalescedInplaceOp,
+                        C10dFunctionalAllReduceInplaceOp,
+                        C10dFunctionalBroadcastInplaceOp,
+                        C10dFunctionalAllGatherIntoTensorOutOp,
+                        C10dFunctionalAutogradAllGatherIntoTensorOp,
+                        C10dFunctionalAutogradReduceScatterTensorOp,
+                        C10dFunctionalAutogradAllToAllSingleOp>();
     target.markUnknownOpDynamicallyLegal([&extraLibraryModuleSymTable,
                                           &specializedNames](Operation *op) {
       if (isa<OperatorOp>(op)) {

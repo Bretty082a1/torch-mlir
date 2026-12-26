@@ -6692,6 +6692,88 @@ def torchao〇choose_qparams_affine〡dtype(input_rank_dtype: Tuple[int, int], m
         result_zero_point_dtype = zero_point_dtype
     return result_scale_dtype, result_zero_point_dtype
 
+@not_present_in_registry
+def _c10d_functional〇all_reduce〡shape(input: List[int], reduce_op: str, group_name: str) -> List[int]:
+    return input
+
+@not_present_in_registry
+def _c10d_functional〇all_reduce〡dtype(input_rank_dtype: Tuple[int, int], reduce_op: str, group_name: str) -> int:
+    return input_rank_dtype[1]
+
+@not_present_in_registry
+def _c10d_functional〇all_reduce_coalesced〡shape(inputs: List[List[int]], reduce_op: str, group_name: str) -> List[List[int]]:
+    return inputs
+
+@not_present_in_registry
+def _c10d_functional〇all_reduce_coalesced〡dtype(inputs_rank_dtype: List[Tuple[int, int]], reduce_op: str, group_name: str) -> List[int]:
+    return [rank_dtype[1] for rank_dtype in inputs_rank_dtype]
+
+@not_present_in_registry
+def _c10d_functional〇all_gather_into_tensor〡shape(input: List[int], group_size: int, group_name: str) -> List[int]:
+    assert group_size > 0
+    assert len(input) > 0
+    return [input[0] * group_size] + input[1:]
+
+@not_present_in_registry
+def _c10d_functional〇all_gather_into_tensor〡dtype(input_rank_dtype: Tuple[int, int], group_size: int, group_name: str) -> int:
+    return input_rank_dtype[1]
+
+@not_present_in_registry
+def _c10d_functional〇all_gather_into_tensor_coalesced〡shape(inputs: List[List[int]], group_size: int, group_name: str) -> List[List[int]]:
+    return [_c10d_functional〇all_gather_into_tensor〡shape(input, group_size, group_name) for input in inputs]
+
+@not_present_in_registry
+def _c10d_functional〇all_gather_into_tensor_coalesced〡dtype(inputs_rank_dtype: List[Tuple[int, int]], group_size: int, group_name: str) -> List[int]:
+    return [rank_dtype[1] for rank_dtype in inputs_rank_dtype]
+
+@not_present_in_registry
+def _c10d_functional〇reduce_scatter_tensor〡shape(input: List[int], reduce_op: str, group_size: int, group_name: str) -> List[int]:
+    assert group_size > 0
+    assert len(input) > 0
+    assert input[0] % group_size == 0
+    return [input[0] // group_size] + input[1:]
+
+@not_present_in_registry
+def _c10d_functional〇reduce_scatter_tensor〡dtype(input_rank_dtype: Tuple[int, int], reduce_op: str, group_size: int, group_name: str) -> int:
+    return input_rank_dtype[1]
+
+@not_present_in_registry
+def _c10d_functional〇reduce_scatter_tensor_coalesced〡shape(inputs: List[List[int]], reduce_op: str, group_size: int, group_name: str) -> List[List[int]]:
+    return [_c10d_functional〇reduce_scatter_tensor〡shape(input, reduce_op, group_size, group_name) for input in inputs]
+
+@not_present_in_registry
+def _c10d_functional〇reduce_scatter_tensor_coalesced〡dtype(inputs_rank_dtype: List[Tuple[int, int]], reduce_op: str, group_size: int, group_name: str) -> List[int]:
+    return [rank_dtype[1] for rank_dtype in inputs_rank_dtype]
+
+@not_present_in_registry
+def _c10d_functional〇all_to_all_single〡shape(input: List[int], output_split_sizes: List[int], input_split_sizes: List[int], group_name: str) -> List[int]:
+    assert len(input) > 0
+    output_size = 0
+    for split_size in output_split_sizes:
+        assert split_size >= 0
+        output_size += split_size
+    return [output_size] + input[1:]
+
+@not_present_in_registry
+def _c10d_functional〇all_to_all_single〡dtype(input_rank_dtype: Tuple[int, int], output_split_sizes: List[int], input_split_sizes: List[int], group_name: str) -> int:
+    return input_rank_dtype[1]
+
+@not_present_in_registry
+def _c10d_functional〇broadcast〡shape(input: List[int], src: int, group_name: str) -> List[int]:
+    return input
+
+@not_present_in_registry
+def _c10d_functional〇broadcast〡dtype(input_rank_dtype: Tuple[int, int], src: int, group_name: str) -> int:
+    return input_rank_dtype[1]
+
+@not_present_in_registry
+def _c10d_functional〇wait_tensor〡shape(tensor: List[int]) -> List[int]:
+    return tensor
+
+@not_present_in_registry
+def _c10d_functional〇wait_tensor〡dtype(tensor_rank_dtype: Tuple[int, int]) -> int:
+    return tensor_rank_dtype[1]
+
 # ==============================================================================
 # Main
 # ==============================================================================

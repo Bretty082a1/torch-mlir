@@ -169,6 +169,9 @@ void populateRestructureNonConstantAxesPattern(RewritePatternSet &patterns,
 std::unique_ptr<OperationPass<func::FuncOp>>
 createRestructureNonConstantAxesPass();
 
+std::unique_ptr<OperationPass<func::FuncOp>>
+createTorchToJsonPass();
+
 } // namespace Torch
 
 /// Registers all Torch transformation passes.

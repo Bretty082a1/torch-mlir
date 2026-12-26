@@ -203,3 +203,129 @@ func.func @scaled_dot_product_flash_attention_for_cpu(%arg0: !torch.vtensor<[1,1
   %0:2 = torch.operator "torch.aten._scaled_dot_product_flash_attention_for_cpu"(%arg0, %arg1, %arg2, %float0.000000e00, %false, %none, %none_0) : (!torch.vtensor<[1,1,5,5],f32>, !torch.vtensor<[1,1,5,5],f32>, !torch.vtensor<[1,1,5,5],f32>, !torch.float, !torch.bool, !torch.none, !torch.none) -> (!torch.vtensor<[1,1,5,5],f32>, !torch.vtensor<[1,1,5],f32>)
   return %0#0 : !torch.vtensor<[1,1,5,5],f32>
 }
+
+// -----
+
+// Snapshot distinct inputs before committing the updates.
+// CHECK-LABEL: func.func @collective_coalesced_inplace(
+// CHECK: %[[S0:.*]] = torch.copy.to_vtensor %arg0
+// CHECK: %[[S1:.*]] = torch.copy.to_vtensor %arg1
+// CHECK: %[[R0:.*]] = torch._c10d_functional.all_reduce %[[S0]]
+// CHECK: %[[R1:.*]] = torch._c10d_functional.all_reduce %[[S1]]
+// CHECK: torch.overwrite.tensor.contents {{.*}} overwrites %arg0
+// CHECK: torch.overwrite.tensor.contents {{.*}} overwrites %arg1
+// CHECK-NOT: torch._c10d_functional.all_reduce_coalesced_
+func.func @collective_coalesced_inplace(%input: !torch.tensor<[?,4],f32>, %other: !torch.tensor<[?,4],f32>) -> !torch.list<tensor> {
+  %sum = torch.constant.str "sum"
+  %group = torch.constant.str "test_group"
+  %list = torch.prim.ListConstruct %input, %other : (!torch.tensor<[?,4],f32>, !torch.tensor<[?,4],f32>) -> !torch.list<tensor>
+  %result = "torch._c10d_functional.all_reduce_coalesced_"(%list, %sum, %group) : (!torch.list<tensor>, !torch.str, !torch.str) -> !torch.list<tensor>
+  return %result : !torch.list<tensor>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @collective_inplace(
+// CHECK: %[[V:.*]] = torch.copy.to_vtensor %arg0
+// CHECK: %[[R:.*]] = torch._c10d_functional.broadcast %[[V]]
+// CHECK: torch.overwrite.tensor.contents %[[R]] overwrites %arg0
+// CHECK: return %arg0
+func.func @collective_inplace(%input: !torch.tensor<[?,?],f32>) -> !torch.tensor<[?,?],f32> {
+  %src = torch.constant.int 0
+  %group = torch.constant.str "test_group"
+  %result = "torch._c10d_functional.broadcast_"(%input, %src, %group) : (!torch.tensor<[?,?],f32>, !torch.int, !torch.str) -> !torch.tensor<[?,?],f32>
+  return %result : !torch.tensor<[?,?],f32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @collective_out(
+// CHECK: %[[R:.*]] = torch._c10d_functional.all_gather_into_tensor %arg0
+// CHECK: torch.overwrite.tensor.contents %[[R]] overwrites %arg1
+// CHECK: return %arg1
+func.func @collective_out(%input: !torch.vtensor<[?,4],f32>, %out: !torch.tensor<[?,4],f32>) -> !torch.tensor<[?,4],f32> {
+  %size = torch.constant.int 2
+  %group = torch.constant.str "test_group"
+  %result = "torch._c10d_functional.all_gather_into_tensor_out"(%input, %size, %group, %out) : (!torch.vtensor<[?,4],f32>, !torch.int, !torch.str, !torch.tensor<[?,4],f32>) -> !torch.tensor<[?,4],f32>
+  return %result : !torch.tensor<[?,4],f32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @autograd_all_gather_into_tensor_static(
+// CHECK: torch._c10d_functional.all_gather_into_tensor
+// CHECK-NOT: torch._c10d_functional_autograd.
+func.func @autograd_all_gather_into_tensor_static(%input: !torch.vtensor<[8,6],f32>) -> !torch.vtensor<[16,6],f32> {
+  %group = torch.constant.str "test_group"
+  %size = torch.constant.int 2
+  %result = "torch._c10d_functional_autograd.all_gather_into_tensor"(%input, %size, %group) : (!torch.vtensor<[8,6],f32>, !torch.int, !torch.str) -> !torch.vtensor<[16,6],f32>
+  return %result : !torch.vtensor<[16,6],f32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @autograd_all_gather_into_tensor_dynamic(
+// CHECK: torch._c10d_functional.all_gather_into_tensor
+// CHECK-NOT: torch._c10d_functional_autograd.
+func.func @autograd_all_gather_into_tensor_dynamic(%input: !torch.vtensor<[?,?],f32>) -> !torch.vtensor<[?,?],f32> {
+  %group = torch.constant.str "test_group"
+  %size = torch.constant.int 2
+  %result = "torch._c10d_functional_autograd.all_gather_into_tensor"(%input, %size, %group) : (!torch.vtensor<[?,?],f32>, !torch.int, !torch.str) -> !torch.vtensor<[?,?],f32>
+  return %result : !torch.vtensor<[?,?],f32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @autograd_reduce_scatter_tensor_static(
+// CHECK: torch._c10d_functional.reduce_scatter_tensor
+// CHECK-NOT: torch._c10d_functional_autograd.
+func.func @autograd_reduce_scatter_tensor_static(%input: !torch.vtensor<[8,6],f32>) -> !torch.vtensor<[4,6],f32> {
+  %group = torch.constant.str "test_group"
+  %size = torch.constant.int 2
+  %sum = torch.constant.str "sum"
+  %result = "torch._c10d_functional_autograd.reduce_scatter_tensor"(%input, %sum, %size, %group) : (!torch.vtensor<[8,6],f32>, !torch.str, !torch.int, !torch.str) -> !torch.vtensor<[4,6],f32>
+  return %result : !torch.vtensor<[4,6],f32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @autograd_reduce_scatter_tensor_dynamic(
+// CHECK: torch._c10d_functional.reduce_scatter_tensor
+// CHECK-NOT: torch._c10d_functional_autograd.
+func.func @autograd_reduce_scatter_tensor_dynamic(%input: !torch.vtensor<[?,?],f32>) -> !torch.vtensor<[?,?],f32> {
+  %group = torch.constant.str "test_group"
+  %size = torch.constant.int 2
+  %sum = torch.constant.str "sum"
+  %result = "torch._c10d_functional_autograd.reduce_scatter_tensor"(%input, %sum, %size, %group) : (!torch.vtensor<[?,?],f32>, !torch.str, !torch.int, !torch.str) -> !torch.vtensor<[?,?],f32>
+  return %result : !torch.vtensor<[?,?],f32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @autograd_all_to_all_single_static(
+// CHECK: torch._c10d_functional.all_to_all_single
+// CHECK-NOT: torch._c10d_functional_autograd.
+func.func @autograd_all_to_all_single_static(%input: !torch.vtensor<[8,6],f32>) -> !torch.vtensor<[8,6],f32> {
+  %group = torch.constant.str "test_group"
+  %size = torch.constant.int 2
+  %four = torch.constant.int 4
+  %splits = torch.prim.ListConstruct %four, %four : (!torch.int, !torch.int) -> !torch.list<int>
+  %result = "torch._c10d_functional_autograd.all_to_all_single"(%input, %splits, %splits, %group) : (!torch.vtensor<[8,6],f32>, !torch.list<int>, !torch.list<int>, !torch.str) -> !torch.vtensor<[8,6],f32>
+  return %result : !torch.vtensor<[8,6],f32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @autograd_all_to_all_single_dynamic(
+// CHECK: torch._c10d_functional.all_to_all_single
+// CHECK-NOT: torch._c10d_functional_autograd.
+func.func @autograd_all_to_all_single_dynamic(%input: !torch.vtensor<[?,?],f32>) -> !torch.vtensor<[?,?],f32> {
+  %group = torch.constant.str "test_group"
+  %size = torch.constant.int 2
+  %zero = torch.constant.int 0
+  %leading = torch.aten.size.int %input, %zero : !torch.vtensor<[?,?],f32>, !torch.int -> !torch.int
+  %half = torch.aten.floordiv.int %leading, %size : !torch.int, !torch.int -> !torch.int
+  %splits = torch.prim.ListConstruct %half, %half : (!torch.int, !torch.int) -> !torch.list<int>
+  %result = "torch._c10d_functional_autograd.all_to_all_single"(%input, %splits, %splits, %group) : (!torch.vtensor<[?,?],f32>, !torch.list<int>, !torch.list<int>, !torch.str) -> !torch.vtensor<[?,?],f32>
+  return %result : !torch.vtensor<[?,?],f32>
+}

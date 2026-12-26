@@ -345,6 +345,16 @@ def DropAbstractInterpCalculations : Pass<"torch-drop-abstract-interp-calculatio
   }];
 }
 
+def TorchToJson : Pass<"torch-to-json", "func::FuncOp"> {
+  let summary = "Torch dialect convert to Json";
+  let constructor = "mlir::torch::Torch::createTorchToJsonPass()";
+
+  let options = [
+    Option<"outputName", "output-name", "std::string", /*default=*/"",
+           "Name/path of output json/info file">
+  ];
+}
+
 def EraseModuleInitializer
     : Pass<"torch-erase-module-initializer", "ModuleOp"> {
   let summary = "Erase the `torch.global_slot.module_initializer` op.";

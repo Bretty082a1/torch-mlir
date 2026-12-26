@@ -2,6 +2,7 @@ add_mlir_conversion_library(TorchMLIRTorchToStablehlo
   TorchToStablehlo.cpp
   StablehloLegalizeUtils.cpp
   Basic.cpp
+  Collective.cpp
   GatherScatter.cpp
   Linear.cpp
   ViewLike.cpp

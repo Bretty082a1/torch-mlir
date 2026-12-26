@@ -23,6 +23,8 @@ add_mlir_library(TorchMLIRTorchPasses
   SimplifyShapeCalculations.cpp
   SimplifyDtypeCalculations.cpp
   SimplifyAbstractInterpCalculationsUtils.cpp
+  ../TorchToJson/TorchToJson.cpp
+  TorchConvertToJson.cpp
 
   ADDITIONAL_HEADER_DIRS
   ${PROJECT_SOURCE_DIR}/include/torch-mlir/Dialect/Torch/Transforms

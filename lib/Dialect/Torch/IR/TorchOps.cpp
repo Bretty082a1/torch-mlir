@@ -3476,6 +3476,293 @@ static bool areSizesAndDtypesCompatible(BaseTensorType a, BaseTensorType b) {
   return true;
 }
 
+namespace {
+
+enum class CollectiveShape { Same, Gather, Scatter, Exchange };
+
+// Verify only facts available in Torch IR. Unknown ranks, dimensions, dtypes
+// and group sizes remain legal; target-specific requirements belong in
+// lowering.
+LogicalResult verifyCollectiveTensor(Operation *op, BaseTensorType inputType,
+                                     BaseTensorType resultType,
+                                     CollectiveShape shape,
+                                     Value groupSizeValue = {}) {
+  if (inputType.hasDtype() && resultType.hasDtype() &&
+      inputType.getDtype() != resultType.getDtype())
+    return op->emitOpError("input and result must have the same dtype");
+
+  int64_t groupSize = 0;
+  bool constantGroupSize =
+      groupSizeValue &&
+      matchPattern(groupSizeValue, m_TorchConstantInt(&groupSize));
+  if (constantGroupSize && groupSize <= 0)
+    return op->emitOpError("group_size must be positive");
+
+  bool needsDimension =
+      shape == CollectiveShape::Scatter || shape == CollectiveShape::Exchange;
+  if (needsDimension) {
+    if (inputType.hasSizes() && inputType.getSizes().empty())
+      return op->emitOpError("input must have rank at least one");
+    if (resultType.hasSizes() && resultType.getSizes().empty())
+      return op->emitOpError("result must have rank at least one");
+  }
+  if (shape == CollectiveShape::Gather && resultType.hasSizes() &&
+      resultType.getSizes().empty())
+    return op->emitOpError("all-gather result must have rank at least one");
+
+  // The native all-gather primitive treats a scalar as one element and returns
+  // a vector of group_size elements. The direct StableHLO lowering may impose
+  // a narrower capability boundary, but that is not a Torch IR invariant.
+  bool scalarGather = shape == CollectiveShape::Gather &&
+                      inputType.hasSizes() && inputType.getSizes().empty();
+  if (inputType.hasSizes() && resultType.hasSizes()) {
+    auto inputSizes = inputType.getSizes();
+    auto resultSizes = resultType.getSizes();
+    if (scalarGather) {
+      if (resultSizes.size() != 1)
+        return op->emitOpError("scalar all-gather requires a rank-one result");
+    } else {
+      if (inputSizes.size() != resultSizes.size())
+        return op->emitOpError("input and result must have the same rank");
+      for (size_t i = shape == CollectiveShape::Same ? 0 : 1;
+           i < inputSizes.size(); ++i)
+        if (inputSizes[i] != kUnknownSize && resultSizes[i] != kUnknownSize &&
+            inputSizes[i] != resultSizes[i])
+          return op->emitOpError(
+              shape == CollectiveShape::Same
+                  ? "input and result dimensions must match"
+                  : "input and result trailing dimensions must match");
+    }
+  }
+
+  if (!constantGroupSize || !inputType.hasSizes())
+    return success();
+  int64_t expectedLeading = kUnknownSize;
+  if (scalarGather) {
+    expectedLeading = groupSize;
+  } else if (!inputType.getSizes().empty() &&
+             inputType.getSizes()[0] != kUnknownSize) {
+    int64_t leading = inputType.getSizes()[0];
+    if (shape == CollectiveShape::Gather) {
+      if (leading > std::numeric_limits<int64_t>::max() / groupSize)
+        return op->emitOpError("gathered leading dimension overflows int64");
+      expectedLeading = leading * groupSize;
+    } else if (shape == CollectiveShape::Scatter) {
+      if (leading % groupSize != 0)
+        return op->emitOpError(
+            "input leading dimension must be divisible by group_size");
+      expectedLeading = leading / groupSize;
+    }
+  }
+  if (expectedLeading != kUnknownSize && resultType.hasSizes() &&
+      resultType.getSizes()[0] != kUnknownSize &&
+      resultType.getSizes()[0] != expectedLeading)
+    return op->emitOpError(shape == CollectiveShape::Scatter
+                               ? "result leading dimension must equal input "
+                                 "dimension divided by group_size"
+                               : "result leading dimension must equal input "
+                                 "dimension times group_size");
+  return success();
+}
+
+LogicalResult verifyCollectiveAlias(Operation *op, BaseTensorType tensorType,
+                                    BaseTensorType resultType) {
+  if (!areSizesAndDtypesCompatible(tensorType, resultType))
+    return op->emitOpError(
+        "aliased tensor and result must have compatible sizes and dtype");
+  if (isa<ValueTensorType>(tensorType) != isa<ValueTensorType>(resultType))
+    return op->emitOpError(
+        "aliased tensor and result must have the same tensor value semantics");
+  return success();
+}
+
+LogicalResult verifyCollectiveList(Operation *op, Value inputs, Value result,
+                                   CollectiveShape shape, Value groupSize = {},
+                                   bool aliases = false) {
+  auto inputElementType =
+      cast<BaseTensorType>(cast<ListType>(inputs.getType()).getContainedType());
+  auto resultElementType =
+      cast<BaseTensorType>(cast<ListType>(result.getType()).getContainedType());
+  auto verifyElement = [&](BaseTensorType inputType) -> LogicalResult {
+    if (failed(verifyCollectiveTensor(op, inputType, resultElementType, shape,
+                                      groupSize)))
+      return failure();
+    return aliases ? verifyCollectiveAlias(op, inputType, resultElementType)
+                   : success();
+  };
+  if (failed(verifyElement(inputElementType)))
+    return failure();
+  SmallVector<Value> elements;
+  if (getListConstructElements(inputs, elements))
+    for (Value element : elements)
+      if (failed(verifyElement(cast<BaseTensorType>(element.getType()))))
+        return failure();
+  return success();
+}
+
+LogicalResult verifyCollectiveSplits(Operation *op, Value splits,
+                                     int64_t expectedSize, bool output) {
+  SmallVector<Value> elements;
+  if (!getListConstructElements(splits, elements))
+    return success();
+  bool allConstant = true;
+  int64_t total = 0;
+  for (Value element : elements) {
+    int64_t size;
+    if (!matchPattern(element, m_TorchConstantInt(&size))) {
+      allConstant = false;
+      continue;
+    }
+    if (size < 0)
+      return op->emitOpError("split sizes must be non-negative");
+    if (size > std::numeric_limits<int64_t>::max() - total)
+      return op->emitOpError("split size sum overflows int64");
+    total += size;
+  }
+  // Empty input splits request implicit splitting. The native functional
+  // primitive nevertheless allocates output from sum(output_split_sizes).
+  if (allConstant && (output || !elements.empty()) &&
+      expectedSize != kUnknownSize && total != expectedSize)
+    return op->emitOpError(
+        output ? "output split sizes must sum to the result leading dimension"
+               : "input split sizes must sum to the input leading dimension");
+  return success();
+}
+
+template <typename OpTy> LogicalResult verifyCollectiveExchange(OpTy op) {
+  auto inputType = cast<BaseTensorType>(op.getInput().getType());
+  auto resultType = cast<BaseTensorType>(op.getResult().getType());
+  if (failed(verifyCollectiveTensor(op, inputType, resultType,
+                                    CollectiveShape::Exchange)))
+    return failure();
+  SmallVector<Value> inputSplits, outputSplits;
+  if (getListConstructElements(op.getInputSplitSizes(), inputSplits) &&
+      getListConstructElements(op.getOutputSplitSizes(), outputSplits) &&
+      !inputSplits.empty() && !outputSplits.empty() &&
+      inputSplits.size() != outputSplits.size())
+    return op.emitOpError(
+        "nonempty input and output split lists must have the same length");
+  int64_t inputLeading =
+      inputType.hasSizes() ? inputType.getSizes()[0] : kUnknownSize;
+  int64_t resultLeading =
+      resultType.hasSizes() ? resultType.getSizes()[0] : kUnknownSize;
+  if (failed(verifyCollectiveSplits(op, op.getInputSplitSizes(), inputLeading,
+                                    false)))
+    return failure();
+  return verifyCollectiveSplits(op, op.getOutputSplitSizes(), resultLeading,
+                                true);
+}
+
+} // namespace
+
+LogicalResult C10dFunctionalAllGatherIntoTensorOp::verify() {
+  return verifyCollectiveTensor(*this,
+                                cast<BaseTensorType>(getInput().getType()),
+                                cast<BaseTensorType>(getResult().getType()),
+                                CollectiveShape::Gather, getGroupSize());
+}
+
+LogicalResult C10dFunctionalAllReduceOp::verify() {
+  return verifyCollectiveTensor(
+      *this, cast<BaseTensorType>(getInput().getType()),
+      cast<BaseTensorType>(getResult().getType()), CollectiveShape::Same);
+}
+
+LogicalResult C10dFunctionalAllReduceCoalescedOp::verify() {
+  return verifyCollectiveList(*this, getInputs(), getResult(),
+                              CollectiveShape::Same);
+}
+
+LogicalResult C10dFunctionalAllGatherIntoTensorCoalescedOp::verify() {
+  return verifyCollectiveList(*this, getInputs(), getResult(),
+                              CollectiveShape::Gather, getGroupSize());
+}
+
+LogicalResult C10dFunctionalReduceScatterTensorOp::verify() {
+  return verifyCollectiveTensor(*this,
+                                cast<BaseTensorType>(getInput().getType()),
+                                cast<BaseTensorType>(getResult().getType()),
+                                CollectiveShape::Scatter, getGroupSize());
+}
+
+LogicalResult C10dFunctionalReduceScatterTensorCoalescedOp::verify() {
+  return verifyCollectiveList(*this, getInputs(), getResult(),
+                              CollectiveShape::Scatter, getGroupSize());
+}
+
+LogicalResult C10dFunctionalAllToAllSingleOp::verify() {
+  return verifyCollectiveExchange(*this);
+}
+
+LogicalResult C10dFunctionalAutogradAllGatherIntoTensorOp::verify() {
+  return verifyCollectiveTensor(*this,
+                                cast<BaseTensorType>(getInput().getType()),
+                                cast<BaseTensorType>(getResult().getType()),
+                                CollectiveShape::Gather, getGroupSize());
+}
+
+LogicalResult C10dFunctionalAutogradReduceScatterTensorOp::verify() {
+  std::string reduction;
+  if (matchPattern(getReduceOp(), m_TorchConstantStr(reduction)) &&
+      reduction != "sum")
+    return emitOpError("autograd reduce-scatter supports only sum reduction");
+  return verifyCollectiveTensor(*this,
+                                cast<BaseTensorType>(getInput().getType()),
+                                cast<BaseTensorType>(getResult().getType()),
+                                CollectiveShape::Scatter, getGroupSize());
+}
+
+LogicalResult C10dFunctionalAutogradAllToAllSingleOp::verify() {
+  return verifyCollectiveExchange(*this);
+}
+
+LogicalResult C10dFunctionalBroadcastOp::verify() {
+  int64_t source;
+  if (matchPattern(getSrc(), m_TorchConstantInt(&source)) && source < 0)
+    return emitOpError("src must be non-negative");
+  return verifyCollectiveTensor(
+      *this, cast<BaseTensorType>(getInput().getType()),
+      cast<BaseTensorType>(getResult().getType()), CollectiveShape::Same);
+}
+
+LogicalResult C10dFunctionalAllReduceInplaceOp::verify() {
+  return verifyCollectiveAlias(*this,
+                               cast<BaseTensorType>(getInput().getType()),
+                               cast<BaseTensorType>(getResult().getType()));
+}
+
+LogicalResult C10dFunctionalBroadcastInplaceOp::verify() {
+  int64_t source;
+  if (matchPattern(getSrc(), m_TorchConstantInt(&source)) && source < 0)
+    return emitOpError("src must be non-negative");
+  return verifyCollectiveAlias(*this,
+                               cast<BaseTensorType>(getInput().getType()),
+                               cast<BaseTensorType>(getResult().getType()));
+}
+
+LogicalResult C10dFunctionalAllGatherIntoTensorOutOp::verify() {
+  auto inputType = cast<BaseTensorType>(getInput().getType());
+  auto outType = cast<BaseTensorType>(getOut().getType());
+  auto resultType = cast<BaseTensorType>(getResult().getType());
+  if (failed(verifyCollectiveTensor(*this, inputType, outType,
+                                    CollectiveShape::Gather, getGroupSize())) ||
+      failed(verifyCollectiveTensor(*this, inputType, resultType,
+                                    CollectiveShape::Gather, getGroupSize())))
+    return failure();
+  return verifyCollectiveAlias(*this, outType, resultType);
+}
+
+LogicalResult C10dFunctionalAllReduceCoalescedInplaceOp::verify() {
+  return verifyCollectiveList(*this, getInputs(), getResult(),
+                              CollectiveShape::Same, {}, true);
+}
+
+LogicalResult C10dFunctionalWaitTensorOp::verify() {
+  return verifyCollectiveAlias(*this,
+                               cast<BaseTensorType>(getTensor().getType()),
+                               cast<BaseTensorType>(getResult().getType()));
+}
+
 bool NonValueTensorLiteralOp::isCompatibleReturnTypes(TypeRange inferred,
                                                       TypeRange actual) {
   if (!isa<BaseTensorType>(actual[0]))
