@@ -1551,6 +1551,11 @@ static Value createLinalgPayloadCalculationForElementwiseOp(
     mulScalar.emitError("unimplemented: Only integer/float dtype supported");
     return nullptr;
   }
+  if (auto view = dyn_cast<AtenViewDtypeOp>(op)) {
+    Type dtype = cast<RankedTensorType>(converter->convertType(view.getType()))
+                     .getElementType();
+    return arith::BitcastOp::create(b, loc, dtype, payloadArgs[0]);
+  }
   if (auto atenToDtype = dyn_cast<AtenToDtypeOp>(op)) {
     Value input = payloadArgs[0];
     Type inputElementType =
@@ -3424,7 +3429,7 @@ public:
              AtenLerpTensorOp, AtenSigmoidOp, AtenExpOp, AtenExpm1Op,
              AtenMinimumOp, AtenMaximumOp, AtenToDtypeOp, AtenClampOp,
              AtenClampTensorOp, AtenRsubScalarOp, AtenMulScalarOp, AtenLogOp,
-             AtenErfOp, AtenSqrtOp, AtenFloorOp, AtenPowScalarOp,
+             AtenErfOp, AtenSqrtOp, AtenFloorOp, AtenPowScalarOp, AtenViewDtypeOp,
              AtenPowTensorScalarOp, AtenPowTensorTensorOp, AtenLog2Op,
              AtenLog10Op, AtenLog1pOp, AtenRsqrtOp, AtenDivScalarOp,
              AtenRemainderScalarOp, AtenRemainderTensorOp, AtenAbsOp,
@@ -3457,6 +3462,18 @@ public:
         operands, [](Value v) { return isa<RankedTensorType>(v.getType()); }));
     auto resultType = cast<RankedTensorType>(
         getTypeConverter()->convertType(op->getResult(0).getType()));
+    // Only equal-width dtype views preserve the elementwise indexing map.
+    if (auto view = dyn_cast<AtenViewDtypeOp>(op)) {
+      auto inputType = cast<RankedTensorType>(operands[0].getType());
+      Type src = inputType.getElementType();
+      Type dst = resultType.getElementType();
+      if (!view.getDtype().getDefiningOp<Torch::ConstantIntOp>() ||
+          inputType.getShape() != resultType.getShape() ||
+          !src.isIntOrFloat() || !dst.isIntOrFloat() ||
+          src.getIntOrFloatBitWidth() != dst.getIntOrFloatBitWidth())
+        return rewriter.notifyMatchFailure(
+            op, "expected a constant dtype and matching shape and bit width");
+    }
     bool hadErrorCreatingPayload = false;
     Value generic = torch_to_linalg::createElementwiseLinalgGeneric(
         rewriter, loc, tensorOperands, resultType.getElementType(),
@@ -5584,7 +5601,7 @@ void mlir::torch::torch_to_linalg::populateUncategorizedPatternsAndLegality(
       AtenDivScalarModeOp, AtenSubTensorOp, AtenLerpTensorOp, AtenSigmoidOp,
       AtenMinimumOp, AtenAtan2Op, AtenMaximumOp, AtenToDtypeOp, AtenClampOp,
       AtenClampTensorOp, AtenRsubScalarOp, AtenLogOp, AtenErfOp, AtenSqrtOp,
-      AtenFloorOp, AtenCeilOp, AtenPreluOp, AtenPowScalarOp,
+      AtenFloorOp, AtenCeilOp, AtenPreluOp, AtenPowScalarOp, AtenViewDtypeOp,
       AtenPowTensorScalarOp, AtenPowTensorTensorOp, AtenLog2Op, AtenLog10Op,
       AtenLog1pOp, AtenRsqrtOp, AtenAbsOp, AtenComplexOp, AtenReciprocalOp,
       AtenBitwiseAndTensorOp, AtenBitwiseAndScalarOp, AtenBitwiseOrTensorOp,

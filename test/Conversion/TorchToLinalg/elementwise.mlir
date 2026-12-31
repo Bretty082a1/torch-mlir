@@ -414,3 +414,38 @@ func.func @elementwise_to_dtype_f32_to_ui64(%arg0: !torch.vtensor<[?],f32>) -> !
   %0 = torch.aten.to.dtype %arg0, %int29, %false, %false, %none : !torch.vtensor<[?],f32>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[?],ui64>
   return %0 : !torch.vtensor<[?],ui64>
 }
+
+// -----
+
+// CHECK-LABEL: func.func @view_dtype_f32_to_i32
+// CHECK: linalg.generic
+// CHECK: ^bb0(%[[INPUT:.*]]: f32, %{{.*}}: i32):
+// CHECK-NEXT: %[[BITS:.*]] = arith.bitcast %[[INPUT]] : f32 to i32
+// CHECK-NEXT: linalg.yield %[[BITS]] : i32
+func.func @view_dtype_f32_to_i32(%arg0: !torch.vtensor<[16,160],f32>) -> !torch.vtensor<[16,160],si32> {
+  %int3 = torch.constant.int 3
+  %0 = torch.aten.view.dtype %arg0, %int3 : !torch.vtensor<[16,160],f32>, !torch.int -> !torch.vtensor<[16,160],si32>
+  return %0 : !torch.vtensor<[16,160],si32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @view_dtype_i32_to_f32
+// CHECK: linalg.generic
+// CHECK: ^bb0(%[[INPUT:.*]]: i32, %{{.*}}: f32):
+// CHECK-NEXT: %[[BITS:.*]] = arith.bitcast %[[INPUT]] : i32 to f32
+// CHECK-NEXT: linalg.yield %[[BITS]] : f32
+func.func @view_dtype_i32_to_f32(%arg0: !torch.vtensor<[?,32],si32>) -> !torch.vtensor<[?,32],f32> {
+  %int6 = torch.constant.int 6
+  %0 = torch.aten.view.dtype %arg0, %int6 : !torch.vtensor<[?,32],si32>, !torch.int -> !torch.vtensor<[?,32],f32>
+  return %0 : !torch.vtensor<[?,32],f32>
+}
+
+// -----
+
+func.func @view_dtype_changes_width(%arg0: !torch.vtensor<[4],f32>) -> !torch.vtensor<[8],si16> {
+  %int2 = torch.constant.int 2
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.view.dtype'}}
+  %0 = torch.aten.view.dtype %arg0, %int2 : !torch.vtensor<[4],f32>, !torch.int -> !torch.vtensor<[8],si16>
+  return %0 : !torch.vtensor<[8],si16>
+}
